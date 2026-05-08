@@ -766,6 +766,66 @@ export const cloudflareStreamPlugin = (pluginOptions: CloudflareStreamPluginConf
       {} as Record<string, CollectionOptions>,
     )
 
+    /**
+     * beforeChange 钩子：当文件由客户端直传完成（例如 Cloudflare Stream 直传）时，
+     * `@payloadcms/plugin-cloud-storage` 会**主动跳过** adapter 的 `handleUpload`
+     * （见其 `hooks/afterChange.js` 中 `files.filter((f) => !f.clientUploadContext)`），
+     * 这意味着我们用于回写 `data.cloudflareStream`（streamId / streamUrl / status / …）
+     * 的逻辑不会被触发，文档保存后那一组字段会全部为空。
+     *
+     * 这里的 hook 在文档落库前补齐最少必要的字段：
+     *   - streamId（来自 `req.file.clientUploadContext`）
+     *   - streamUrl（用 streamDomain 拼出 watch 链接，方便 admin 立即可点）
+     *   - status='processing' / uploadedAt
+     *
+     * 其余字段（duration / thumbnailUrl / size / downloadUrl）由已有的
+     * `createAfterChangeHook` 在 Cloudflare 处理完成后异步轮询补齐。
+     *
+     * 调用方（例如 import-from-url 路由）若已经把 `data.cloudflareStream` 显式设置好，
+     * 且其 streamId 与 `clientUploadContext.streamId` 一致，本 hook 会跳过、不覆盖。
+     */
+    const createBeforeChangeHook = (collectionSlug: string): CollectionBeforeChangeHook => {
+      return ({ data, req }) => {
+        const file = req.file as
+          | { clientUploadContext?: CloudflareStreamClientUploadContext }
+          | undefined
+        const ctxStreamId = file?.clientUploadContext?.streamId
+
+        if (!ctxStreamId) {
+          return data
+        }
+
+        const existing = (data as Record<string, any> | undefined)?.cloudflareStream as
+          | { streamId?: string }
+          | undefined
+
+        // 调用方已经手动写过同一个 streamId（例如 import-from-url 服务端兜底流程），
+        // 不要去覆盖它已经填好的 size / duration 等额外字段。
+        if (existing?.streamId === ctxStreamId) {
+          return data
+        }
+
+        const options = getOptions()
+        if (options.debug) {
+          console.log(
+            `[cloudflare-stream] beforeChange: 从 clientUploadContext 回写 cloudflareStream，collection=${collectionSlug}, streamId=${ctxStreamId}`,
+          )
+        }
+
+        const streamDomain = options.streamDomain
+        const streamUrl = streamDomain ? `${streamDomain}/${ctxStreamId}/watch` : ''
+
+        ;(data as Record<string, any>).cloudflareStream = {
+          status: 'processing',
+          streamId: ctxStreamId,
+          streamUrl,
+          uploadedAt: new Date(),
+        }
+
+        return data
+      }
+    }
+
     // 实现 afterChangeHook
     const createAfterChangeHook = (collectionSlug: string): CollectionAfterChangeHook => {
       return async ({ doc, req, operation }) => {
@@ -895,7 +955,8 @@ export const cloudflareStreamPlugin = (pluginOptions: CloudflareStreamPluginConf
           return collection
         }
 
-        // 创建该集合的 afterChangeHook
+        // 创建该集合的 hooks
+        const beforeChangeHook = createBeforeChangeHook(collection.slug)
         const afterChangeHook = createAfterChangeHook(collection.slug)
 
         return {
@@ -909,6 +970,7 @@ export const cloudflareStreamPlugin = (pluginOptions: CloudflareStreamPluginConf
           hooks: {
             ...(collection.hooks || {}),
             afterChange: [...(collection.hooks?.afterChange || []), afterChangeHook],
+            beforeChange: [...(collection.hooks?.beforeChange || []), beforeChangeHook],
           },
         }
       }),

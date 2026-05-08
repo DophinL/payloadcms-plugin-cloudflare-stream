@@ -28,9 +28,17 @@ export const CloudflareClientUploadHandler = createClientUploadHandler<HandlerEx
     let toastId: string | number | undefined
     let uploadSessionEstablished = false
     let errorNotified = false
+    let postUploadFinalizeTimer: ReturnType<typeof setTimeout> | undefined
 
     const describeUpload = () =>
       `${file.name || '未命名视频'} · ${uploadType === 'tus' ? '分片上传' : '直传'}`
+
+    const clearFinalizeTimer = () => {
+      if (postUploadFinalizeTimer) {
+        clearTimeout(postUploadFinalizeTimer)
+        postUploadFinalizeTimer = undefined
+      }
+    }
 
     const showLoadingToast = (message: string, description?: string) => {
       toastId = toast.loading(message, {
@@ -40,18 +48,10 @@ export const CloudflareClientUploadHandler = createClientUploadHandler<HandlerEx
       })
     }
 
-    const showSuccessToast = (message: string, description?: string) => {
-      toastId = toast.success(message, {
-        duration: 3000,
-        description: description ?? describeUpload(),
-        id: toastId,
-      })
-      toastId = undefined
-    }
-
     const showErrorToast = (message: string, description?: string) => {
+      clearFinalizeTimer()
       toastId = toast.error(message, {
-        duration: 3000,
+        duration: 4000,
         description,
         id: toastId,
       })
@@ -72,6 +72,17 @@ export const CloudflareClientUploadHandler = createClientUploadHandler<HandlerEx
       showErrorToast('上传失败', normalizedError.message)
     }
 
+    /**
+     * Cloudflare 直传完成后并不代表整个保存流程结束 —— 客户端 handler 一旦 resolve，
+     * 接下来还要走 Payload 表单 POST、服务端创建/更新文档、Cloudflare 后台转码等阶段。
+     *
+     * 之前这里直接把 toast 切成 3s 自动消失的 success，导致用户看到「直传 100%」之后
+     * 进度提示瞬间没了，会误以为流程已经全部完成。这里改成：
+     *   1. 先把 loading toast 文案换成「上传完成，正在保存到 CMS…」并保持转圈状态；
+     *   2. 几秒后 fallback 切成「上传完成」success toast 再短暂展示；
+     *
+     * 这样用户在保存的等待期内一直能看到「还在进行中」的视觉反馈，又不会让 toast 永久残留。
+     */
     const emitSuccess = (streamId: string) => {
       callbacks?.onSuccess?.({
         collectionSlug,
@@ -79,7 +90,31 @@ export const CloudflareClientUploadHandler = createClientUploadHandler<HandlerEx
         streamId,
         uploadType,
       })
-      showSuccessToast('上传完成')
+
+      const description = describeUpload()
+
+      // 阶段 1：直传完成、Payload 还在保存
+      const pendingToastId = toast.loading('视频上传完成，正在保存到 CMS…', {
+        description,
+        duration: Infinity,
+        id: toastId,
+      })
+      toastId = pendingToastId
+
+      // 阶段 2：兜底将 toast 收尾。Payload 自己也会弹「Saved successfully」，
+      // 这里给一个相对宽松的窗口，确保 CMS 保存请求往返 + 服务端 hook 回写都已经完成。
+      clearFinalizeTimer()
+      postUploadFinalizeTimer = setTimeout(() => {
+        toast.success('视频已保存，云端处理中…', {
+          description,
+          duration: 4000,
+          id: pendingToastId,
+        })
+        if (toastId === pendingToastId) {
+          toastId = undefined
+        }
+        postUploadFinalizeTimer = undefined
+      }, 6000)
     }
 
     const emitProgress = (bytesUploaded: number, bytesTotal: number) => {
